@@ -10,14 +10,16 @@
    - 5.1 [Avvio e ciclo di vita](#51-avvio-e-ciclo-di-vita)
    - 5.2 [DJI SDK: integrazione e pattern reflection](#52-dji-sdk-integrazione-e-pattern-reflection)
    - 5.3 [DroneController](#53-dronecontroller)
-   - 5.4 [LocalApiServer (Ktor)](#54-localapiserver-ktor)
-   - 5.5 [Sistema missioni e KmzGenerator](#55-sistema-missioni-e-kmzgenerator)
-   - 5.6 [Scheduling missioni ricorrenti](#56-scheduling-missioni-ricorrenti)
-   - 5.7 [RTSP e live video](#57-rtsp-e-live-video)
-   - 5.8 [Telemetria — DTO e strutture dati](#58-telemetria--dto-e-strutture-dati)
-   - 5.9 [MainActivity](#59-mainactivity)
-   - 5.10 [Endpoint API Android (porta 8080)](#510-endpoint-api-android-porta-8080)
-   - 5.11 [Struttura file Android](#511-struttura-file-android)
+   - 5.4 [Controllo gimbal](#54-controllo-gimbal)
+   - 5.5 [GimbalJoystickView](#55-gimbaljoystickview)
+   - 5.6 [LocalApiServer (Ktor)](#56-localapiserver-ktor)
+   - 5.7 [Sistema missioni e KmzGenerator](#57-sistema-missioni-e-kmzgenerator)
+   - 5.8 [Scheduling missioni ricorrenti](#58-scheduling-missioni-ricorrenti)
+   - 5.9 [RTSP e live video](#59-rtsp-e-live-video)
+   - 5.10 [Telemetria — DTO e strutture dati](#510-telemetria--dto-e-strutture-dati)
+   - 5.11 [MainActivity](#511-mainactivity)
+   - 5.12 [Endpoint API Android (porta 8080)](#512-endpoint-api-android-porta-8080)
+   - 5.13 [Struttura file Android](#513-struttura-file-android)
 6. [Server Python — wareman-server](#6-server-python--wareman-server)
    - 6.1 [Struttura e responsabilità](#61-struttura-e-responsabilità)
    - 6.2 [config.py — configurazione runtime](#62-configpy--configurazione-runtime)
@@ -142,17 +144,19 @@ L'operatore definisce il perimetro GPS di un edificio tramite la dashboard. Il s
 │  ├── BootReceiver        (BroadcastReceiver)                    │
 │  └── MainActivity                                               │
 │       ├── DroneController   (DJI SDK v5 via reflection)         │
-│       │    ├── readTelemetry()   KeyManager polling             │
-│       │    ├── mission methods   WaypointMissionManager         │
-│       │    ├── RTSP methods      LiveStreamManager              │
+│       │    ├── readTelemetry()       KeyManager polling          │
+│       │    ├── mission methods       WaypointMissionManager      │
+│       │    ├── RTSP methods          LiveStreamManager           │
+│       │    ├── gimbal methods        GimbalManager / GimbalKey   │
 │       │    └── event listeners  (proxy DJI callback)            │
+│       ├── GimbalJoystickView (custom View touch joystick)       │
 │       └── LocalApiServer (Ktor CIO)                             │
 │            ├── HTTP REST   /telemetry, /mission/*, /rtsp/*, ... │
 │            └── WebSocket   /ws/telemetry, /ws/mission           │
-└──────────────────────────────────┬──────────────────────────────┘
-                                   │ RF link integrato (2.4/5.8 GHz)
-                                   ▼
-                              Drone DJI
+└──────────────────────────────┬──────────────────────────────────┘
+                               │ RF link integrato (2.4/5.8 GHz)
+                               ▼
+                          Drone DJI
 ```
 
 ---
@@ -219,6 +223,7 @@ Android crea MainActivity
       ├── (application as WareManApp).droneController = ...  ← per MissionScheduler
       ├── requestNeededPermissions()
       ├── LocalApiServer(port=8080).start()
+      ├── configura GimbalJoystickView (callback onVelocity, onStop)
       └── tvDeviceIp.text = getLocalIpAddress()
 
 Callback asincrono DJI → DjiInitializer.onRegisterSuccess()
@@ -246,7 +251,7 @@ Il DJI SDK v5 è incluso come tre artefatti distinti:
 | `dji-sdk-v5-aircraft-provided` | `compileOnly` | Solo compile time (stub jar senza implementazione) |
 | `dji-sdk-v5-networkImp` | `runtimeOnly` | Solo runtime (implementazione reale) |
 
-Le classi interne del DJI — come `WaypointMissionManager`, `LiveStreamManager`, `MediaDataCenter` e tutte le interfacce listener — esistono come stub nel jar `compileOnly` (per compilare) ma la loro implementazione concreta è nel jar `runtimeOnly`. Usarle direttamente causerebbe problemi di linking. La soluzione è la **reflection Java**: si caricano le classi per nome a runtime, si cercano i metodi per nome e si invocano dinamicamente.
+Le classi interne del DJI — come `WaypointMissionManager`, `LiveStreamManager`, `GimbalManager`, `MediaDataCenter` e tutte le interfacce listener — esistono come stub nel jar `compileOnly` (per compilare) ma la loro implementazione concreta è nel jar `runtimeOnly`. Usarle direttamente causerebbe problemi di linking. La soluzione è la **reflection Java**: si caricano le classi per nome a runtime, si cercano i metodi per nome e si invocano dinamicamente.
 
 #### Pattern base
 
@@ -375,7 +380,121 @@ fun isSimulatorEnabled(): Boolean
 
 ---
 
-### 5.4 LocalApiServer (Ktor)
+### 5.4 Controllo gimbal
+
+Il gimbal è la testa motorizzata che orienta la fotocamera. `DroneController` espone due modalità di controllo.
+
+#### rotateGimbalPitch() — angolo assoluto
+
+Porta il gimbal a un angolo pitch preciso (es. -30° = guarda a 30° sotto l'orizzonte, -90° = nadir/dritto verso il basso).
+
+```kotlin
+fun rotateGimbalPitch(pitchDeg: Double, onLog: (String) -> Unit): Result<Unit>
+```
+
+La funzione tenta due strategie in ordine:
+
+**Strategia 1 — GimbalManager.rotate() via reflection:**
+1. `resolveGimbalManager()` cerca il manager in due percorsi:
+   - Classe standalone: `dji.v5.manager.aircraft.gimbal.GimbalManager` (singleton)
+   - Via `MediaDataCenter.getGimbalManager()`
+2. `buildGimbalRotation(type, pitchDeg)` costruisce un oggetto `GimbalRotation` in modalità `ABSOLUTE` — il tipo runtime viene estratto dalla firma del metodo `rotate()`
+3. `invokeWithLatch(gimbalMgr, "rotate", arrayOf(rotation))` invia il comando e aspetta la conferma
+
+**Strategia 2 (fallback) — GimbalKey action via KeyManager:**
+Se `GimbalManager` non è disponibile, `rotateGimbalViaKey()`:
+1. Costruisce `GimbalRotation` caricando direttamente `dji.sdk.keyvalue.value.gimbal.GimbalRotation`
+2. Prova una lista di nomi candidati per la chiave action del gimbal: `KeyGimbalControlRotation`, `KeyGimbalRotation`, `KeyGimbalAbsoluteAngle`, ecc.
+3. Per ogni candidato tenta `KeyManager.performAction(key, rotation)`
+
+**Debug:** `GET /debug/gimbal-methods` scannerizza tutti i campi di `GimbalKey` e prova `KeyManager.getValue()` su ognuno — utile per trovare il nome esatto della chiave sulla versione SDK del drone in uso.
+
+#### setGimbalVelocity() — controllo in velocità
+
+Controlla il gimbal in modalità rate (velocità angolare), usato dal joystick fisico sull'RC.
+
+```kotlin
+fun setGimbalVelocity(pitchDegPerSec: Double, yawDegPerSec: Double, onLog: (String) -> Unit)
+```
+
+Risolve `GimbalManager` con lo stesso meccanismo di `rotateGimbalPitch()`, poi invia un `GimbalRotation` in modalità `SPEED` con i valori di velocità forniti. Se velocità = 0, il gimbal si ferma.
+
+#### getCurrentGimbalPitch()
+
+```kotlin
+fun getCurrentGimbalPitch(): Double?
+```
+
+Legge l'angolo pitch corrente del gimbal via `KeyManager.getValue()`. Usato da `MainActivity` per aggiornare il display `tvGimbalPitch` quando il joystick non è attivo.
+
+---
+
+### 5.5 GimbalJoystickView
+
+Custom `View` Android che implementa un **joystick 2D a molla** per il controllo in velocità del gimbal.
+
+**File:** `GimbalJoystickView.kt`
+
+#### Interfaccia
+
+```kotlin
+var onVelocity: ((pitch: Float, yaw: Float) -> Unit)? = null
+// chiamato ad ogni movimento del dito; pitch e yaw normalizzati -1..+1
+
+var onStop: (() -> Unit)? = null
+// chiamato quando il dito viene sollevato
+
+val isTracking: Boolean
+// true mentre l'utente trascina
+```
+
+#### Comportamento
+
+- **Drag verticale** → controlla il pitch (su = positivo = gimbal guarda in su, giù = negativo = nadir)
+- **Drag orizzontale** → controlla lo yaw del gimbal (destra = positivo)
+- **Rilascio** → il thumb torna automaticamente al centro, emette `onStop` con velocità = 0
+- Il thumb è **clampato al cerchio** (non al quadrato): `sqrt(dx²+dy²) ≤ trackR - thumbR`
+
+#### Disegno (onDraw)
+
+Disegnato su `Canvas`:
+- Cerchio sfondo scuro (`#1A1A1A`) con bordo verde neon (`#39FF14`)
+- Assi X/Y in grigio (`#333333`) come riferimento
+- Label "P" (pitch) in alto, "Y" (yaw) a destra
+- Thumb: cerchio pieno verde con punto interno scuro (per distinguerlo dal bordo)
+
+#### Integrazione in MainActivity
+
+```kotlin
+// In MainActivity.onCreate():
+gimbalJoystick.onVelocity = { pitch, yaw ->
+    gimbalPitchVel = pitch
+    gimbalYawVel   = yaw
+    if (!gimbalLoopActive) {
+        gimbalLoopActive = true
+        mainHandler.post(gimbalVelocityRunnable)
+    }
+}
+gimbalJoystick.onStop = {
+    gimbalLoopActive = false
+    mainHandler.removeCallbacks(gimbalVelocityRunnable)
+    gimbalPitchVel = 0f
+    gimbalYawVel   = 0f
+    Thread { droneController.setGimbalVelocity(0.0, 0.0) {} }.start()
+}
+```
+
+**Gimbal velocity loop:** il `gimbalVelocityRunnable` viene postato sul main handler ogni ~100ms (10 Hz). Ad ogni tick:
+- Moltiplica i valori normalizzati (-1..+1) per `GIMBAL_MAX_DEG_PER_SEC`
+- Chiama `droneController.setGimbalVelocity()` su un thread separato (per non bloccare il main thread)
+
+Quando il ticker di `MainActivity` aggiorna l'UI (ogni 1s):
+- Se il joystick **non è attivo** (`!gimbalJoystick.isTracking`): legge `getCurrentGimbalPitch()` e aggiorna `tvGimbalPitch`
+- Se il joystick è **attivo**: non sovrascrive il display per non creare jitter visivo
+
+---
+
+### 5.6 LocalApiServer (Ktor)
 
 Server HTTP/WS embedded, stesso processo Android, non richiede framework esterno.
 
@@ -383,10 +502,17 @@ Server HTTP/WS embedded, stesso processo Android, non richiede framework esterno
 embeddedServer(CIO, port = 8080, host = "0.0.0.0") {
     install(CORS) { anyHost() }             // necessario per client su macchine diverse
     install(ContentNegotiation) { json() }  // @Serializable → JSON automatico
-    install(WebSockets) { pingPeriodMillis = 20_000 }
+    install(WebSockets) {
+        pingPeriodMillis = 20_000
+        timeoutMillis    = 20_000
+        maxFrameSize     = Long.MAX_VALUE
+        masking          = false
+    }
     routing { ... }
 }
 ```
+
+Il server viene avviato su un **thread daemon dedicato** (`start(wait = true)`) — questo isola le eccezioni (`BindException` se la porta è già in uso) dal main thread di Android, evitando crash nell'`onCreate()`.
 
 Tutti gli endpoint sono in un unico blocco `routing { }` flat. `ContentNegotiation` permette di scrivere `call.respond(oggetto)` e `call.receive<Tipo>()` senza serializzazione manuale.
 
@@ -417,7 +543,7 @@ Entrambi si chiudono automaticamente quando il client si disconnette (`isActive`
 
 ---
 
-### 5.5 Sistema missioni e KmzGenerator
+### 5.7 Sistema missioni e KmzGenerator
 
 #### Il formato KMZ DJI WPML 1.0.2
 
@@ -482,6 +608,29 @@ fun buildPerimeterWaypoints(
 fun generate(params: MissionParams, outputDir: File): File
 ```
 
+#### MissionParams — parametri completi
+
+```kotlin
+data class MissionParams(
+    val name: String,                              // nome del file KMZ (senza estensione)
+    val waypoints: List<Waypoint>,                 // lista waypoint (lat, lon, alt)
+    val speedMs: Double = 8.0,                     // velocità di crociera in m/s
+    val finishAction: FinishAction = FinishAction.AUTO_LAND,
+    val takeOffSecurityHeightM: Double = 20.0,     // altezza di decollo sicuro (m)
+    val droneEnumValue: Int = 77,                  // codice modello drone (vedi tabella)
+    val photoAtWaypoints: Boolean = false,         // scatta foto a ogni waypoint
+    val gimbalPitchDeg: Double = -30.0,            // angolo pitch gimbal per le foto
+    val landingDescentAltM: Double = 1.0           // quota del waypoint di discesa pre-atterraggio
+)
+```
+
+**`FinishAction`** (enum):
+- `AUTO_LAND`: atterraggio sul posto all'ultimo waypoint
+- `GO_HOME`: ritorno al punto di decollo
+- `HOVER`: rimane in hovering all'ultimo waypoint
+
+**`landingDescentAltM`**: se > 0, `KmzGenerator` aggiunge un waypoint intermedio di discesa a questa quota prima dell'atterraggio. Questo garantisce una discesa controllata e graduale invece di scendere direttamente da quota di crociera.
+
 #### Algoritmo di espansione poligono (miter offset)
 
 Per ogni vertice del poligono:
@@ -522,7 +671,7 @@ Accessibile via ADB o file manager Android senza root. L'endpoint `/mission/fold
 
 ---
 
-### 5.6 Scheduling missioni ricorrenti
+### 5.8 Scheduling missioni ricorrenti
 
 #### Componenti
 
@@ -605,7 +754,7 @@ AlarmManager scatta → MissionAlarmReceiver.onReceive()
 
 ---
 
-### 5.7 RTSP e live video
+### 5.9 RTSP e live video
 
 #### Avvio streaming RTSP
 
@@ -638,7 +787,7 @@ La catena di operazioni via reflection in `startRtsp()`:
 
 ---
 
-### 5.8 Telemetria — DTO e strutture dati
+### 5.10 Telemetria — DTO e strutture dati
 
 #### TelemetryData (interna, non serializzata)
 
@@ -694,7 +843,7 @@ Usato come risposta generica per tutti i comandi POST (missioni, RTSP, simulator
 
 ---
 
-### 5.9 MainActivity
+### 5.11 MainActivity
 
 Unica Activity del progetto. Usa `AppCompatActivity`, niente Fragment né ViewModel.
 
@@ -709,7 +858,26 @@ private val telemetryTicker = object : Runnable {
     }
 }
 ```
-`refreshTelemetry()` chiama `droneController.readTelemetry()` sul main thread (rapido, millisecondi) e aggiorna i TextView.
+`refreshTelemetry()` chiama `droneController.readTelemetry()` sul main thread (rapido, millisecondi) e aggiorna i TextView. Se il joystick gimbal **non è in uso**, aggiorna anche `tvGimbalPitch` con l'angolo corrente letto via `getCurrentGimbalPitch()`.
+
+**Loop velocità gimbal:**
+```kotlin
+private val GIMBAL_MAX_DEG_PER_SEC = 30.0  // velocità massima gimbal
+
+@Volatile private var gimbalPitchVel = 0f
+@Volatile private var gimbalYawVel   = 0f
+@Volatile private var gimbalLoopActive = false
+
+private val gimbalVelocityRunnable = object : Runnable {
+    override fun run() {
+        if (!gimbalLoopActive) return
+        val p = gimbalPitchVel.toDouble() * GIMBAL_MAX_DEG_PER_SEC
+        val y = gimbalYawVel.toDouble()   * GIMBAL_MAX_DEG_PER_SEC
+        Thread { droneController.setGimbalVelocity(p, y) {} }.start()
+        mainHandler.postDelayed(this, 100)  // ~10 Hz
+    }
+}
+```
 
 **Permessi richiesti a runtime:**
 - `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`
@@ -719,13 +887,13 @@ private val telemetryTicker = object : Runnable {
 - `WRITE/READ_EXTERNAL_STORAGE` (API ≤ 29/32)
 
 **Ciclo di vita:**
-- `onCreate`: crea DroneController, avvia LocalApiServer
+- `onCreate`: crea DroneController, avvia LocalApiServer, configura joystick gimbal
 - `onStart`: ticker UI, tenta registrazione DJI se i permessi ci sono
-- `onStop`: rimuove ticker, `unbindLiveVideo()`, `unregisterMissionListeners()`
+- `onStop`: rimuove ticker, ferma loop gimbal, `unbindLiveVideo()`, `unregisterMissionListeners()`
 
 ---
 
-### 5.10 Endpoint API Android (porta 8080)
+### 5.12 Endpoint API Android (porta 8080)
 
 #### Sistema
 | Metodo | Path | Descrizione | Risposta esempio |
@@ -770,7 +938,8 @@ private val telemetryTicker = object : Runnable {
   "takeOffHeight": 20,
   "droneEnumValue": 77,
   "photoAtWaypoints": true,
-  "gimbalPitchDeg": -30
+  "gimbalPitchDeg": -30,
+  "landingDescentAltM": 1.0
 }
 ```
 Risposta: `{"success":"true","filename":"edificio_A.kmz","waypointCount":"5","distanceM":"412.3","durationS":"51"}`
@@ -813,12 +982,13 @@ Risposta: `{"success":"true","filename":"edificio_A.kmz","waypointCount":"5","di
 #### Debug
 | Metodo | Path | Descrizione |
 |---|---|---|
-| GET | `/debug/sdk-methods` | Dump metodi SDKManager e LiveStreamManager a runtime |
+| GET | `/debug/sdk-methods` | Dump metodi SDKManager, MediaDataCenter e LiveStreamManager a runtime |
 | GET | `/debug/mission-methods` | Dump metodi WaypointMissionManager a runtime |
+| GET | `/debug/gimbal-methods` | Scan campi GimbalKey + prova getValue su ognuno — per trovare le chiavi disponibili sull'SDK in uso |
 
 ---
 
-### 5.11 Struttura file Android
+### 5.13 Struttura file Android
 
 ```
 app/src/main/
@@ -835,22 +1005,26 @@ app/src/main/
 ├── java/com/aberbaijan/wareman/
 │   ├── WareManApp.kt              ← Application; espone droneController
 │   ├── DjiInitializer.kt          ← SDK init + registerApp + chiama registerMissionListeners
-│   ├── MainActivity.kt            ← UI, ticker 1s, ciclo di vita
+│   ├── MainActivity.kt            ← UI, ticker 1s, loop gimbal, ciclo di vita
+│   ├── GimbalJoystickView.kt      ← custom View joystick 2D a molla per controllo gimbal
 │   ├── LocalApiServer.kt          ← tutti gli endpoint HTTP/WS Ktor
 │   ├── TelemetryDto.kt            ← TelemetryDto @Serializable, SimpleResult
 │   ├── MissionDto.kt              ← MissionStatus, MissionFileInfo, LatLon,
 │   │                                 ScheduleType, MissionSchedule, MissionScheduleRequest,
-│   │                                 MissionGenerateRequest
+│   │                                 MissionGenerateRequest (incl. landingDescentAltM)
 │   ├── KmzGenerator.kt            ← generazione KMZ WPML 1.0.2, miter-offset polygon
 │   ├── MissionScheduler.kt        ← scheduling, AlarmManager, persistenza JSON
 │   ├── MissionAlarmReceiver.kt    ← BroadcastReceiver per allarmi missione
 │   ├── BootReceiver.kt            ← BroadcastReceiver per reboot
 │   └── dji/
-│       ├── DroneController.kt     ← tutto il DJI SDK: telemetria, missioni, RTSP, listener
+│       ├── DroneController.kt     ← tutto il DJI SDK: telemetria, missioni, RTSP,
+│       │                             gimbal (rotateGimbalPitch, setGimbalVelocity,
+│       │                             resolveGimbalManager, buildGimbalRotation,
+│       │                             rotateGimbalViaKey), listener
 │       └── TelemetryData.kt       ← data class interna (non serializzata)
 │
 └── res/
-    ├── layout/activity_main.xml
+    ├── layout/activity_main.xml   ← include GimbalJoystickView + tvGimbalPitch
     └── xml/accessory_filter.xml   ← filtro USB AOA per il DJI SDK
 ```
 
@@ -1088,6 +1262,7 @@ La porta 9000 espone tutti gli endpoint Android più quelli aggiuntivi del serve
 | POST | `/config/android` | `{"ip":"...","port":8080}` — aggiorna IP Android a runtime |
 | WS | `/ws/telemetry` | Fan-out: invia TelemetryDto a tutti i browser connessi |
 | GET | `/` o `/dashboard` | Serve `static/index.html` (dashboard React buildata) |
+| GET | `/docs` | Swagger UI con documentazione interattiva di tutti gli endpoint |
 
 ---
 
@@ -1117,7 +1292,7 @@ wareman-server/
 │   ├── go2rtc_manager.py   ← start_go2rtc(), stop_go2rtc() (subprocess asyncio)
 │   └── go2rtc_config.py    ← generate_real_config(), generate_sim_config()
 ├── go2rtc/
-│   └── go2rtc.exe          ← binario go2rtc
+│   └── go2rtc.exe          ← binario go2rtc (non in git, da scaricare separatamente)
 └── static/                 ← build della dashboard (npm run build → dist/ → qui)
 ```
 
@@ -1403,6 +1578,29 @@ Browser — VideoPanel: WebRTCPlayer
 Utente vede il live video nel browser
 ```
 
+### Flusso 6: Controllo gimbal via joystick (sull'RC)
+
+```
+Utente trascina GimbalJoystickView (sull'RC)
+  │  onVelocity(pitch, yaw)  ← valori -1..+1
+  ▼
+MainActivity — gimbalVelocityRunnable (loop 10 Hz)
+  │  pitch * GIMBAL_MAX_DEG_PER_SEC  → pitchDegPerSec
+  │  yaw   * GIMBAL_MAX_DEG_PER_SEC  → yawDegPerSec
+  ▼
+DroneController.setGimbalVelocity(pitchDegPerSec, yawDegPerSec)
+  │  resolveGimbalManager() → GimbalManager (singleton o via MediaDataCenter)
+  │  buildGimbalRotation(type, pitch, mode=SPEED)
+  │  GimbalManager.rotate(rotation, callback)
+  ▼
+Drone DJI — gimbal si muove alla velocità indicata
+
+Utente solleva il dito → onStop()
+  │  gimbalLoopActive = false
+  │  setGimbalVelocity(0.0, 0.0) → gimbal si ferma
+  └── ticker 1s: getCurrentGimbalPitch() → tvGimbalPitch aggiornato
+```
+
 ---
 
 ## 9. Punti critici e limitazioni note
@@ -1412,6 +1610,10 @@ Utente vede il live video nel browser
 I nomi delle interfacce listener e dei metodi callback nel DJI SDK v5 sono stati inferiti dalla struttura tipica dell'SDK ma **non verificati con un drone fisico**. Se i listener non si registrano, `getMissionStatus()` fa polling come fallback senza crashare, ma lo stato è meno aggiornato.
 
 **Come verificare:** con il drone connesso, chiamare `GET /debug/mission-methods` e confrontare i nomi reali con le costanti `MISSION_STATE_LISTENER_CANDIDATES` e `MISSION_PROGRESS_LISTENER_CANDIDATES` in `DroneController.kt`. Correggere i nomi se necessario.
+
+### Gimbal control: percorso dipende dalla versione SDK
+
+`resolveGimbalManager()` prova più percorsi perché il modo di accedere al `GimbalManager` cambia tra versioni del DJI SDK v5. Se entrambi i percorsi falliscono, il fallback usa `rotateGimbalViaKey()` che tenta più nomi di chiave action. `GET /debug/gimbal-methods` aiuta a identificare quale chiave è disponibile sull'SDK in uso.
 
 ### readTelemetry() sul main thread
 
@@ -1461,6 +1663,8 @@ cd wareman-server
 python -m venv .venv
 .venv\Scripts\activate        # Windows
 pip install -r requirements.txt
+# scarica il binario go2rtc da https://github.com/AlexxIT/go2rtc/releases
+# e mettilo in wareman-server/go2rtc/go2rtc.exe
 ```
 
 **3. Dashboard React — build:**
@@ -1496,8 +1700,8 @@ xcopy /E /Y dist\* ..\wareman-server\static\
 1. Avvia il server Python:
    cd wareman-server
    .venv\Scripts\activate
-   WAREMAN_MODE=simulator python main.py
-   (oppure su Windows: set WAREMAN_MODE=simulator && python main.py)
+   set WAREMAN_MODE=simulator && python main.py   # Windows
+   WAREMAN_MODE=simulator python main.py          # Linux/Mac
 2. Apri il browser su http://localhost:9000
    └── il badge mostra "SIMULATOR"
    └── la telemetria mostra un drone che esegue il percorso rettangolare simulato
@@ -1521,7 +1725,8 @@ xcopy /E /Y dist\* ..\wareman-server\static\
      ],
      "offsetMeters": 5,
      "photoAtWaypoints": true,
-     "gimbalPitchDeg": -30
+     "gimbalPitchDeg": -30,
+     "landingDescentAltM": 1.0
    }
 
 2. POST http://localhost:9000/mission/start { "filename": "mio_edificio.kmz" }
@@ -1554,3 +1759,18 @@ POST http://localhost:9000/schedule/create
 ```
 
 Gli schedule sono persistiti su `mission_schedules.json` nell'RC e sopravvivono ai riavvii.
+
+### Controllare il gimbal dall'RC
+
+Il gimbal si controlla fisicamente tramite il **joystick verde** nell'UI dell'app Android sull'RC:
+- **Trascina in su/giù** → pitch (su = guarda in su, giù = nadir)
+- **Trascina sinistra/destra** → yaw del gimbal
+- **Rilascia** → si ferma, l'angolo corrente viene mostrato accanto al joystick
+
+Per portare il gimbal a un angolo preciso via API:
+```
+# Porta il gimbal a -30° (guarda 30° sotto l'orizzonte)
+POST http://localhost:8080/dji-simulator/start   ← non è questo
+# Non esiste un endpoint REST per rotateGimbalPitch — è solo on-device via joystick.
+# Il pitch automatico nelle missioni è configurato tramite gimbalPitchDeg in /mission/generate
+```
